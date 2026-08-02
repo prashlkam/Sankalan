@@ -1,0 +1,25 @@
+# Phase 2 overlay: run the tunnel WITHOUT ENCRYPTION.
+#
+# The daemon refuses to start with the passthrough codec unless this variable is
+# set, so disabling encryption is always a deliberate, visible act rather than a
+# default that someone forgets to change. This overlay exists to validate the
+# plumbing -- TUN read, encapsulate, transmit, decapsulate, TUN write, kernel
+# routing -- before cryptography can obscure a plumbing bug.
+#
+# It is also what produces the "before" half of the encryption demo: a tcpdump on
+# the underlay with this overlay shows cleartext, and the same capture without it
+# (Phase 4) shows ciphertext.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.phase2.yml up -d
+#
+# Delete this file once Phase 4 lands, or keep it purely for the demo contrast.
+
+services:
+  client:
+    environment:
+      VPNSIM_INSECURE_PASSTHROUGH: "1"
+      VPNSIM_LOG_LEVEL: "DEBUG"
+  gateway:
+    environment:
+      VPNSIM_INSECURE_PASSTHROUGH: "1"
+      VPNSIM_LOG_LEVEL: "DEBUG"

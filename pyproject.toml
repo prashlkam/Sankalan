@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vpnsim"
+version = "0.1.0"
+description = "A local VPN simulator: WireGuard-style encrypted tunnel over TUN devices, with traffic monitoring and flow analytics."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Prashanth Kamath" }]
+
+dependencies = [
+    # X25519 + ChaCha20-Poly1305. BLAKE2s and HMAC come from the stdlib.
+    "cryptography>=42.0",
+    # Metrics exporter on each daemon.
+    "prometheus-client>=0.20",
+]
+
+[project.optional-dependencies]
+# The analytics service runs in its own container and does not need to be
+# installed alongside the data-plane daemons.
+analytics = [
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.29",
+]
+dev = [
+    "pytest>=8.0",
+    "pytest-timeout>=2.3",
+    "ruff>=0.4",
+    # Only used for packet-crafting in tests and for debugging captures;
+    # deliberately NOT a runtime dependency of the data path.
+    "scapy>=2.5",
+]
+
+[project.scripts]
+vpnsim = "vpnsim.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Unit and integration tests must never need root or Docker; only e2e does.
+markers = [
+    "e2e: requires the full docker compose topology to be running",
+    "root: requires CAP_NET_ADMIN / a real TUN device",
+]
+addopts = "-ra --strict-markers"
+timeout = 60
+
+[tool.ruff]
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM"]

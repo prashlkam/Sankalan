@@ -1,0 +1,222 @@
+# Local VPN simulator topology.
+#
+# The network layout is the load-bearing part of this file. The client has NO
+# interface on `destnet`, so "traffic reaches the destination only via the
+# gateway" is enforced by topology rather than by configuration. The negative
+# test in tests/e2e cannot pass by accident: there is physically no other path.
+#
+#   client ──underlay(172.28)── gateway ──destnet(172.29)── echo / files / dns
+#      └────────────────────obs(172.30)────────┴── prometheus / grafana / analytics
+#
+# Tunnel overlay (inside the TUN devices): 10.8.0.0/24, gateway .1, client .2
+
+name: vpnsim
+
+x-node-common: &node-common
+  build:
+    context: .
+    dockerfile: docker/node.Dockerfile
+  cap_add:
+    # Required to create TUN devices and modify routing/iptables. Note this is
+    # NOT --privileged: the containers get exactly one extra capability.
+    - NET_ADMIN
+  devices:
+    - /dev/net/tun:/dev/net/tun
+  restart: unless-stopped
+
+services:
+
+  # --- Data plane ------------------------------------------------------------
+
+  client:
+    <<: *node-common
+    container_name: vpnsim-client
+    hostname: client
+    environment:
+      VPNSIM_ROLE: client
+      VPNSIM_LISTEN_PORT: "51820"
+      VPNSIM_PEER_ENDPOINT: "172.28.0.20:51820"
+      VPNSIM_TUN_ADDR: "10.8.0.2/24"
+      VPNSIM_PEER_TUN_ADDR: "10.8.0.1"
+      VPNSIM_METRICS_PORT: "9101"
+      VPNSIM_FLOW_DB: "/data/flows-client.db"
+      # Routing mode: full | app-scoped | none. `none` leaves the routing table
+      # untouched so the tunnel can be exercised without capturing the node.
+      VPNSIM_ROUTE_MODE: "none"
+      VPNSIM_WAIT_FOR: "172.28.0.20"
+    sysctls:
+      # Phase 0 finding: /proc/sys is read-only at runtime, and a per-interface
+      # sysctl cannot be set for an interface that does not exist yet. Setting
+      # `default` means tun0 inherits it at creation and never acquires an IPv6
+      # link-local -- so the daemon is not handed router solicitations it has
+      # no business parsing. See docs/environment.md.
+      net.ipv6.conf.all.disable_ipv6: "1"
+      net.ipv6.conf.default.disable_ipv6: "1"
+    volumes:
+      - ./keys:/keys:ro
+      - flowdata:/data
+      - captures:/captures
+    networks:
+      underlay:
+        ipv4_address: 172.28.0.10
+      obs:
+        ipv4_address: 172.30.0.10
+    depends_on:
+      - gateway
+
+  gateway:
+    <<: *node-common
+    container_name: vpnsim-gateway
+    hostname: gateway
+    environment:
+      VPNSIM_ROLE: gateway
+      VPNSIM_LISTEN_PORT: "51820"
+      VPNSIM_TUN_ADDR: "10.8.0.1/24"
+      VPNSIM_METRICS_PORT: "9102"
+      VPNSIM_FLOW_DB: "/data/flows-gateway.db"
+      # Masquerade tunnel traffic out of this interface so the destination
+      # only ever sees the gateway's address.
+      VPNSIM_NAT_EGRESS_NET: "172.29.0.0/24"
+      VPNSIM_TUN_NET: "10.8.0.0/24"
+    sysctls:
+      net.ipv6.conf.all.disable_ipv6: "1"
+      net.ipv6.conf.default.disable_ipv6: "1"
+      net.ipv4.ip_forward: "1"
+    volumes:
+      - ./keys:/keys:ro
+      - flowdata:/data
+      - captures:/captures
+    networks:
+      underlay:
+        ipv4_address: 172.28.0.20
+      destnet:
+        ipv4_address: 172.29.0.20
+      obs:
+        ipv4_address: 172.30.0.20
+
+  # --- Destination services (reachable only through the tunnel) --------------
+
+  echo:
+    build:
+      context: .
+      dockerfile: docker/dest.Dockerfile
+    container_name: vpnsim-echo
+    hostname: echo
+    command: ["echo-server", "--port", "8080"]
+    restart: unless-stopped
+    networks:
+      destnet:
+        ipv4_address: 172.29.0.30
+
+  files:
+    build:
+      context: .
+      dockerfile: docker/dest.Dockerfile
+    container_name: vpnsim-files
+    hostname: files
+    # Generates a deterministic payload on boot; the e2e throughput test
+    # verifies its checksum end to end through the tunnel.
+    command: ["file-server", "--port", "8081", "--generate-mb", "100"]
+    restart: unless-stopped
+    networks:
+      destnet:
+        ipv4_address: 172.29.0.31
+
+  dns:
+    build:
+      context: .
+      dockerfile: docker/dest.Dockerfile
+    container_name: vpnsim-dns
+    hostname: dns
+    command: ["dns-server"]
+    restart: unless-stopped
+    cap_add:
+      - NET_BIND_SERVICE
+    networks:
+      destnet:
+        ipv4_address: 172.29.0.32
+
+  # --- Observability ---------------------------------------------------------
+
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    container_name: vpnsim-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=6h
+      - --web.enable-lifecycle
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - promdata:/prometheus
+    ports:
+      - "9090:9090"
+    restart: unless-stopped
+    networks:
+      obs:
+        ipv4_address: 172.30.0.40
+
+  grafana:
+    image: grafana/grafana:11.1.0
+    container_name: vpnsim-grafana
+    environment:
+      # Local-only demo stack: anonymous viewing keeps the "clone and run"
+      # criterion honest. Not a pattern to copy into anything internet-facing.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Admin"
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_USERS_DEFAULT_THEME: "dark"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafanadata:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+    networks:
+      obs:
+        ipv4_address: 172.30.0.41
+
+  analytics:
+    build:
+      context: .
+      dockerfile: docker/analytics.Dockerfile
+    container_name: vpnsim-analytics
+    environment:
+      # Each daemon owns its own SQLite file rather than sharing one. Two
+      # writers on a single SQLite database across containers means lock
+      # contention for no benefit; the analytics service ATTACHes both
+      # read-only and UNIONs them at query time instead.
+      VPNSIM_FLOW_DBS: "/data/flows-client.db,/data/flows-gateway.db"
+    volumes:
+      - flowdata:/data:ro
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+    networks:
+      obs:
+        ipv4_address: 172.30.0.42
+
+networks:
+  underlay:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+  destnet:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.29.0.0/24
+  obs:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+
+volumes:
+  flowdata:
+  promdata:
+  grafanadata:
+  captures:
